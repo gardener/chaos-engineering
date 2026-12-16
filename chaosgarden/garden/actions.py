@@ -9,6 +9,9 @@ from typing import Any, Callable, Dict, List, Set, Tuple, Union
 from box import Box
 
 from chaosgarden.garden import get_kubeconfig
+from chaosgarden.garden.workload_identity import (
+    WORKLOAD_IDENTITY_SUPPORTED_CLOUD_PROVIDERS, WorkloadIdentityTokenSource,
+    get_workload_identity, resolve_workload_identity_credentials)
 from chaosgarden.k8s import supplement_selector, to_authenticator
 from chaosgarden.k8s.actions import run_pod_failure_simulation
 from chaosgarden.k8s.api.cluster import API, Cluster
@@ -301,6 +304,11 @@ class Target(Enum):
     SystemComponents  = 'SystemComponents'
     Workers           = 'Workers'
 
+def resolve_workload_identity(garden, workload_identity, cloud_provider, region = None, azure_cloud = None) -> Tuple[Dict, Dict]:
+    token_source = WorkloadIdentityTokenSource(garden, workload_identity.metadata.namespace, workload_identity.metadata.name)
+    token_source() # fail fast (e.g. missing permission) before any simulation starts
+    return resolve_workload_identity_credentials(cloud_provider, workload_identity, token_source, region = region, azure_cloud = azure_cloud)
+
 def b64decode_and_add(source_dict, source_key, dest_dict, dest_key, fail_if_missing = True):
     if source_key in source_dict:
         dest_dict[dest_key] = base64.b64decode(source_dict[source_key]).decode('utf-8')
@@ -382,20 +390,17 @@ def resolve_cloud_provider_simulation(zone, configuration, secrets) -> Tuple[Cal
     project         = Box(garden.client(API.CustomResources).get_cluster_custom_object(name = configuration.garden_project, group = 'core.gardener.cloud', version = 'v1beta1', plural = 'projects'))
     shoot           = Box(garden.client(API.CustomResources).get_namespaced_custom_object(name = configuration.garden_shoot, namespace = project.spec.namespace, group = 'core.gardener.cloud', version = 'v1beta1', plural = 'shoots'))
 
+    workload_identity = None
     if 'secretBindingName' in shoot.spec:
         binding     = Box(garden.client(API.CustomResources).get_namespaced_custom_object(name = shoot.spec.secretBindingName, namespace = project.spec.namespace, group = 'core.gardener.cloud', version = 'v1beta1', plural = 'secretbindings'))
         credentials = Box(garden.client(API.CoreV1).read_namespaced_secret(name = binding.secretRef.name, namespace = binding.secretRef.namespace).data)
     elif 'credentialsBindingName' in shoot.spec:
         binding     = Box(garden.client(API.CustomResources).get_namespaced_custom_object(name = shoot.spec.credentialsBindingName, namespace = project.spec.namespace, group = 'security.gardener.cloud', version = 'v1alpha1', plural = 'credentialsbindings'))
         if binding.credentialsRef.get('kind') == 'WorkloadIdentity':
-            raise RuntimeError(
-                f'Shoot {shoot.metadata.name} uses Workload Identity credentials, which cannot be '
-                f'resolved by this tool. The Workload Identity trust chain is between the Gardener '
-                f'OIDC issuer and the cloud provider, and cannot be leveraged by external clients. '
-                f'Please use the cloud provider-specific modules (e.g. chaosgarden.aws, '
-                f'chaosgarden.gcp, chaosgarden.azure) directly with explicit credentials instead '
-                f'of the chaosgarden.garden module.')
-        credentials = Box(garden.client(API.CoreV1).read_namespaced_secret(name = binding.credentialsRef.name, namespace = binding.credentialsRef.namespace).data)
+            workload_identity = get_workload_identity(garden, binding.credentialsRef.namespace, binding.credentialsRef.name)
+            credentials       = None
+        else:
+            credentials = Box(garden.client(API.CoreV1).read_namespaced_secret(name = binding.credentialsRef.name, namespace = binding.credentialsRef.namespace).data)
     else:
         raise RuntimeError("Neither credentialsBindingName nor secretBindingName is present in shoot.spec")
 
@@ -416,6 +421,8 @@ def resolve_cloud_provider_simulation(zone, configuration, secrets) -> Tuple[Cal
     # handle different cloud providers
     cloud_provider = shoot.spec.provider.type
     zone = resolve_zone(zone, resolve_zones(shoot.spec))
+    if workload_identity is not None and cloud_provider not in WORKLOAD_IDENTITY_SUPPORTED_CLOUD_PROVIDERS:
+        raise ValueError(f'Shoot {shoot.metadata.name} uses Workload Identity credentials, which are not supported for cloud provider {cloud_provider} (supported are {", ".join(WORKLOAD_IDENTITY_SUPPORTED_CLOUD_PROVIDERS)})!')
     if cloud_provider == 'alicloud':
         filters = {
             'instances': {'Tag-key': f'kubernetes.io/cluster/{shoot.status.technicalID}'},
@@ -437,9 +444,13 @@ def resolve_cloud_provider_simulation(zone, configuration, secrets) -> Tuple[Cal
             filters['vpcs'] = [{'Name': 'vpc-id', 'Values': [shoot.spec.provider.infrastructureConfig.networks.vpc.id]}]
         configuration = {
             'aws_region': shoot.spec.region}
-        secrets = {}
-        b64decode_and_add(credentials, 'accessKeyID', secrets, 'aws_access_key_id')
-        b64decode_and_add(credentials, 'secretAccessKey', secrets, 'aws_secret_access_key')
+        if workload_identity is not None:
+            wi_configuration, secrets = resolve_workload_identity(garden, workload_identity, cloud_provider, region = shoot.spec.region)
+            configuration.update(wi_configuration)
+        else:
+            secrets = {}
+            b64decode_and_add(credentials, 'accessKeyID', secrets, 'aws_access_key_id')
+            b64decode_and_add(credentials, 'secretAccessKey', secrets, 'aws_secret_access_key')
     elif cloud_provider == 'azure':
         cloud = configuration.get('azure_cloud', 'AZURE_PUBLIC_CLOUD')
         filters = {
@@ -451,11 +462,15 @@ def resolve_cloud_provider_simulation(zone, configuration, secrets) -> Tuple[Cal
             'resourceGroup' in shoot.spec.provider.infrastructureConfig and \
             'name' in shoot.spec.provider.infrastructureConfig.resourceGroup:
             configuration['azure_resource_group'] = shoot.spec.provider.infrastructureConfig.resourceGroup.name
-        b64decode_and_add(credentials, 'subscriptionID', configuration, 'azure_subscription_id')
-        secrets = {'azure_cloud': cloud}
-        b64decode_and_add(credentials, 'clientID', secrets, 'client_id')
-        b64decode_and_add(credentials, 'clientSecret', secrets, 'client_secret')
-        b64decode_and_add(credentials, 'tenantID', secrets, 'tenant_id')
+        if workload_identity is not None:
+            wi_configuration, secrets = resolve_workload_identity(garden, workload_identity, cloud_provider, azure_cloud = cloud)
+            configuration.update(wi_configuration)
+        else:
+            b64decode_and_add(credentials, 'subscriptionID', configuration, 'azure_subscription_id')
+            secrets = {'azure_cloud': cloud}
+            b64decode_and_add(credentials, 'clientID', secrets, 'client_id')
+            b64decode_and_add(credentials, 'clientSecret', secrets, 'client_secret')
+            b64decode_and_add(credentials, 'tenantID', secrets, 'tenant_id')
     elif cloud_provider == 'gcp':
         filters = {
             'instances': f'labels.k8s-cluster-name={shoot.status.technicalID}',
@@ -466,8 +481,11 @@ def resolve_cloud_provider_simulation(zone, configuration, secrets) -> Tuple[Cal
             'name' in shoot.spec.provider.infrastructureConfig.networks.vpc:
             filters['networks'] = f'name={shoot.spec.provider.infrastructureConfig.networks.vpc.name}'
         configuration = None
-        secrets = {
-            'service_account_info': json.loads(base64.b64decode(credentials['serviceaccount.json']).decode('utf-8'))}
+        if workload_identity is not None:
+            _, secrets = resolve_workload_identity(garden, workload_identity, cloud_provider)
+        else:
+            secrets = {
+                'service_account_info': json.loads(base64.b64decode(credentials['serviceaccount.json']).decode('utf-8'))}
     elif cloud_provider == 'openstack':
         filters = {
             'servers': {'metadata': f'kubernetes.io-cluster-{shoot.status.technicalID}'}}

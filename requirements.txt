@@ -2,7 +2,7 @@ azure-mgmt-network>=22.2.0,<23
 chaostoolkit>=1.15.0,<2
 chaostoolkit-lib>=1.33.1,<2
 chaostoolkit-aws>=0.21.2,<1
-chaostoolkit-azure>=0.11.0,<1
+chaostoolkit-azure>=0.16.0,<1
 chaostoolkit-google-cloud-platform>=0.8.0,<1
 chaostoolkit-kubernetes>=0.26.3,<1
 kubernetes>=28.1.0
@@ -14,6 +14,11 @@ urllib3>=1.26.14,<2
 aliyun-python-sdk-core>=2.13.36,<3
 aliyun-python-sdk-ecs>=4.24.30,<5
 aliyun-python-sdk-vpc>=3.0.33,<4
+
+# Workload Identity support (chaosgarden/garden/workload_identity.py) requires `identity_pool.SubjectTokenSupplier`
+# (google-auth) and `ClientAssertionCredential` (azure-identity):
+google-auth>=2.29.0
+azure-identity>=1.16.0
 
 # The following packages are needed for VMware vSphere support:
 # - nsx-policy-python-sdk (developed and tested with 4.0.1.0.0)

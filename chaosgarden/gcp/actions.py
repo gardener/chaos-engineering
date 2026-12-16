@@ -5,14 +5,14 @@ from datetime import datetime, timedelta
 from threading import Thread
 from typing import Dict, Tuple
 
-from chaosgcp import client as gcp_client
 from chaoslib.types import Configuration, Secrets
 from logzero import logger
 
-from chaosgarden.gcp import (create_firewall, delete_firewall, list_firewalls,
-                             list_instances, list_networks,
-                             project_id_from_secrets, restart_instance,
-                             resume_instance, suspend_instance, tag_instance,
+from chaosgarden.gcp import (compute_client, create_firewall,
+                             delete_firewall, list_firewalls, list_instances,
+                             list_networks, project_id_from_secrets,
+                             restart_instance, resume_instance,
+                             suspend_instance, tag_instance,
                              terminate_instance, wait_on_global_operations,
                              wait_on_zonal_operations)
 from chaosgarden.util import (norm_filters, validate_duration, validate_mode,
@@ -49,7 +49,7 @@ def assess_filters_impact(
 
     # report impact the given zone and filters will have
     logger.info(f'Validating client credentials and listing probably impacted instances and/or networks with the given arguments {zone=} and {filters=}:')
-    client = gcp_client(service_name = 'compute', version = 'v1', secrets = secrets)
+    client = compute_client(secrets)
     instances = list_instances(client, project_id_from_secrets(secrets), zone, filters['instances'])
     logger.info(f'{len(instances)} instance(s) would be impacted:')
     for instance in sorted(instances, key = lambda instance: instance.name):
@@ -92,7 +92,7 @@ def run_compute_failure_simulation(
     validate_zone(zone)
     filters = norm_filters(filters, ['instances'], ['networks'], '')
     instances_filter = filters['instances']
-    client = gcp_client(service_name = 'compute', version = 'v1', secrets = secrets)
+    client = compute_client(secrets)
 
     # distinguish modes
     if mode == 'terminate':
@@ -163,7 +163,7 @@ def run_network_failure_simulation(
     filters = norm_filters(filters, ['instances', 'networks'], [], '')
     instances_filter = filters['instances']
     networks_filter  = filters['networks']
-    client = gcp_client(service_name = 'compute', version = 'v1', secrets = secrets)
+    client = compute_client(secrets)
 
     # prepare to block network traffic
     logger.info(f'Partitioning networks matching `{networks_filter}` with instances matching `{instances_filter}` in zone {zone} ({mode} with instance {"restart" if requires_restart else "suspend/resume"}).')
@@ -199,7 +199,7 @@ def rollback_network_failure_simulation(
     filters = norm_filters(filters, ['instances', 'networks'], [], '')
     instances_filter = filters['instances']
     networks_filter  = filters['networks']
-    client = gcp_client(service_name = 'compute', version = 'v1', secrets = secrets)
+    client = compute_client(secrets)
 
     # rollback simulation gracefully
     logger.info(f'Unpartitioning networks matching `{networks_filter}` with instances matching `{instances_filter}` in zone {zone} ({mode}).')

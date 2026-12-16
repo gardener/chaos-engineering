@@ -6,12 +6,12 @@ from datetime import datetime, timedelta
 from threading import Thread
 from typing import Dict, List
 
-from chaosaws import aws_client
 from chaosaws.ec2.actions import (list_instances, restart_instances_any_type,
                                   terminate_instances_any_type)
 from chaoslib.types import Configuration, Secrets
 from logzero import logger
 
+from chaosgarden.aws import ec2_client
 from chaosgarden.util import (norm_filters, validate_duration, validate_mode,
                               validate_zone)
 from chaosgarden.util.terminator import Terminator
@@ -47,7 +47,7 @@ def assess_filters_impact(
 
     # report impact the given zone and filters will have
     logger.info(f'Validating client credentials and listing probably impacted instances and/or networks with the given arguments {zone=} and {filters=}:')
-    client = aws_client(resource_name = 'ec2', configuration = configuration, secrets = secrets)
+    client = ec2_client(configuration = configuration, secrets = secrets)
     instances_filter = list(filters['instances'])
     instances_filter.append({'Name': 'availability-zone', 'Values': [zone]})
     instances_filter.append({'Name': 'instance-state-name', 'Values': ['pending', 'running', 'stopping', 'stopped']})
@@ -92,7 +92,7 @@ def run_compute_failure_simulation(
     validate_zone(zone)
     filters = norm_filters(filters, ['instances'], ['vpcs', 'subnets'], [])
     instances_filter = filters['instances']
-    client = aws_client(resource_name = 'ec2', configuration = configuration, secrets = secrets)
+    client = ec2_client(configuration = configuration, secrets = secrets)
 
     # distinguish modes
     if mode == 'terminate':
@@ -160,7 +160,7 @@ def run_network_failure_simulation(
     filters = norm_filters(filters, ['vpcs', 'subnets'], ['instances'], [])
     vpcs_filter = filters['vpcs']
     subnets_filter = filters['subnets']
-    client = aws_client(resource_name = 'ec2', configuration = configuration, secrets = secrets)
+    client = ec2_client(configuration = configuration, secrets = secrets)
 
     # block network traffic
     logger.info(f'Partitioning VPCs matching {vpcs_filter} in zone {zone} ({mode}).')
@@ -187,7 +187,7 @@ def rollback_network_failure_simulation(
     filters = norm_filters(filters, ['vpcs', 'subnets'], ['instances'], [])
     vpcs_filter = filters['vpcs']
     subnets_filter = filters['subnets']
-    client = aws_client(resource_name = 'ec2', configuration = configuration, secrets = secrets)
+    client = ec2_client(configuration = configuration, secrets = secrets)
 
     # rollback simulation gracefully
     logger.info(f'Unpartitioning VPCs matching {vpcs_filter} in zone {zone} ({mode}).')

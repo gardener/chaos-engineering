@@ -3,12 +3,23 @@ import time
 from uuid import uuid4
 
 from box import Box
+from chaosgcp import client as gcp_client
 from chaoslib.types import Secrets
+from googleapiclient.discovery import build
 from logzero import logger
 
 
+def compute_client(secrets: Secrets):
+    # pre-built credentials (e.g. refreshable Workload Identity credentials, see `chaosgarden.garden`) take precedence
+    # over the service account (file/info) supported by `chaosgcp`
+    if secrets and secrets.get('credentials') is not None:
+        return build('compute', version = 'v1', credentials = secrets['credentials'])
+    return gcp_client(service_name = 'compute', version = 'v1', secrets = secrets)
+
 def project_id_from_secrets(secrets: Secrets):
-    if 'service_account_info' in secrets:
+    if 'project_id' in secrets:
+        return secrets['project_id']
+    elif 'service_account_info' in secrets:
         return secrets['service_account_info']['project_id']
     elif 'service_account_file' in secrets:
         with open(secrets['service_account_file'], 'rt') as file:

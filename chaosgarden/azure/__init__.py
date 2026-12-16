@@ -1,12 +1,15 @@
 import time
 
+from azure.mgmt.compute import ComputeManagementClient
 from azure.mgmt.network import NetworkManagementClient
+from azure.mgmt.resourcegraph import ResourceGraphClient
 from azure.mgmt.resourcegraph.models import (QueryRequest, QueryRequestOptions,
                                              ResultFormat)
 from box import Box
 from chaosazure import (init_compute_management_client,
                         init_resource_graph_client)
 from chaosazure.auth import auth
+from chaosazure.common.cloud import get_or_raise
 from chaosazure.common.config import load_configuration, load_secrets
 from chaoslib.types import Configuration, Secrets
 from logzero import logger
@@ -15,9 +18,22 @@ from logzero import logger
 class AzureClient():
     def __init__(self, configuration, secrets):
         self.subscription_id = configuration['azure_subscription_id']
-        self.resourcegraph   = init_resource_graph_client(experiment_secrets = secrets)
-        self.compute         = init_compute_management_client(experiment_secrets = secrets, experiment_configuration = configuration)
-        self.network         = AzureClient._init_network_management_client(experiment_secrets = secrets, experiment_configuration = configuration)
+        if secrets and secrets.get('credential') is not None:
+            # pre-built credential (e.g. refreshable Workload Identity credential, see `chaosgarden.garden`) takes
+            # precedence over the service principal/token supported by `chaosazure`
+            self._init_clients_with_credential(secrets['credential'], get_or_raise(secrets.get('azure_cloud')))
+        else:
+            self.resourcegraph = init_resource_graph_client(experiment_secrets = secrets)
+            self.compute       = init_compute_management_client(experiment_secrets = secrets, experiment_configuration = configuration)
+            self.network       = AzureClient._init_network_management_client(experiment_secrets = secrets, experiment_configuration = configuration)
+
+    def _init_clients_with_credential(self, credential, cloud):
+        # same as `chaosazure`, but with a given credential instead of one created from secrets
+        base_url = cloud.endpoints.resource_manager
+        scopes = [base_url + '/.default']
+        self.resourcegraph = ResourceGraphClient(credential = credential, credential_scopes = scopes, base_url = base_url)
+        self.compute       = ComputeManagementClient(credential = credential, credential_scopes = scopes, subscription_id = self.subscription_id, base_url = base_url)
+        self.network       = NetworkManagementClient(credential = credential, credential_scopes = scopes, subscription_id = self.subscription_id, base_url = base_url)
 
     # missing network client initialization in upstream chaosazure implementation
     @staticmethod

@@ -80,11 +80,71 @@ The following [secret](https://chaostoolkit.org/reference/api/experiment/#secret
 
 You can omit this field if `$KUBECONFIG` points to your `kubeconfig` file (default).
 
-### Workload Identity Limitation
+### Workload Identity
 
-Shoots that use [Workload Identity](https://github.com/gardener/gardener/blob/master/docs/usage/shoot/shoot-workload-identity.md) instead of static credentials (i.e. the `CredentialsBinding` references a `WorkloadIdentity` rather than a `Secret`) are **not supported** by this module. The Workload Identity trust chain is between the Gardener OIDC issuer and the cloud provider and cannot be leveraged by external clients like this tool.
+Shoots that use [Workload Identity](https://github.com/gardener/gardener/blob/master/docs/usage/shoot/shoot-workload-identity.md) instead of static credentials (i.e. the `CredentialsBinding` references a `WorkloadIdentity` rather than a `Secret`) are supported for `aws`, `azure`, and `gcp` (the cloud providers for which Gardener supports Workload Identity).
 
-If your shoot uses Workload Identity, please use the cloud provider-specific modules directly with explicit credentials instead.
+Instead of reading a `Secret`, this module then requests short-lived tokens for the `WorkloadIdentity` from the Gardener API server (`TokenRequest` on the `workloadidentities/token` subresource) and exchanges them with the cloud provider, using the non-secret configuration of the `WorkloadIdentity` (`spec.targetSystem.providerConfig`):
+
+- `aws`: `AssumeRoleWithWebIdentity` for `roleARN`
+- `azure`: client assertion for `clientID` in `tenantID`, operating on `subscriptionID`
+- `gcp`: Workload Identity Federation token exchange as per `credentialsConfig`, operating on `projectID` (only the default universe domain `googleapis.com` and its `sts`/`iamcredentials` endpoints are accepted, as the config is editable by any project member)
+
+The resulting cloud credentials are refreshed automatically with a fresh Gardener token whenever they expire, so even long-running simulations (and their rollbacks) keep working. Tokens and credentials are kept in memory only.
+
+#### Required Permission
+
+Requesting Workload Identity tokens requires the `create` permission on the `workloadidentities/token` subresource in the namespace of the `WorkloadIdentity` (as referenced by `credentialsRef.namespace` of the shoot's `CredentialsBinding`, which may differ from the project namespace). Gardener intentionally does **not** grant it to project members by default, not even to project admins. If the permission is missing, the module fails fast with an explanatory error before any simulation starts. In that case, use the cloud provider-specific modules directly with explicit credentials instead.
+
+#### Security Considerations
+
+:warning: Read this before granting the permission. It is **not** a chaosgarden-specific permission:
+
+- **It hands out the shoot's full infrastructure permissions.** The token is a bearer token for the cloud role/identity of the `WorkloadIdentity`, i.e. the same permissions Gardener uses to manage the shoot's infrastructure (e.g. creating and deleting networks, machines, and on GCP even service accounts). Whoever holds the permission can request tokens directly (e.g. with `kubectl create --raw`) and use them for anything that role allows, not only for chaosgarden simulations.
+- **Access cannot be revoked immediately.** Tokens can be requested with the landscape's maximum lifetime (`48h` by default). Removing the permission only prevents new tokens; already issued tokens and the cloud sessions obtained with them stay valid until they expire. Cutting access off immediately requires recreating the `WorkloadIdentity` (changing its UID and thereby its `sub` claim), which only helps if the cloud trust relationship is pinned to that UID (and not a wildcard).
+- **Grantees can pass it on.** Kubernetes only lets users create role bindings for permissions they hold themselves. A grantee who is also a project admin (who may create `Roles`/`RoleBindings` in the project namespace) can therefore bind the permission to further users or service accounts.
+- **Do not grant it to service accounts in the project namespace.** Project members with the service account manager role can request tokens for any service account in the project namespace, so binding the permission to such a service account effectively grants it to all of them.
+- **Cloud audit logs cannot tell grantees and Gardener apart.** The cloud provider sees the same `sub` claim as for Gardener's own requests (on AWS, only the freely chosen session name `chaosgarden` differs). Attribution to a person is only possible via the audit log of the Gardener API server (`TokenRequest` on `workloadidentities/token`).
+
+Recommendations for Gardener landscape operators:
+
+- Grant the permission only temporarily (for the duration of the chaos tests) and remove it afterwards.
+- Grant it to individual users who are **not** project admins, e.g. project viewers, so that they cannot pass it on. Project viewers cannot read `WorkloadIdentity` resources, so also grant `get` on the `WorkloadIdentity` (as in the example below), which is all that the cloud provider simulations need.
+- Restrict it to the single `WorkloadIdentity` of the shoot via `resourceNames`.
+- Only grant it if the owner of the cloud account accepts that the grantee can act with the shoot's infrastructure permissions.
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: my-workload-identity-token-requestor
+  namespace: garden-myproj # namespace of the WorkloadIdentity
+rules:
+- apiGroups: ["security.gardener.cloud"]
+  resources: ["workloadidentities/token"] # grants the cloud provider permissions of the WorkloadIdentity, see above
+  resourceNames: ["my-workload-identity"]
+  verbs: ["create"]
+- apiGroups: ["security.gardener.cloud"]
+  resources: ["workloadidentities"] # read access, required for project viewers
+  resourceNames: ["my-workload-identity"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: my-workload-identity-token-requestor
+  namespace: garden-myproj # namespace of the WorkloadIdentity
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: my-workload-identity-token-requestor
+subjects: # individual users only, preferably not project admins, see above
+- apiGroup: rbac.authorization.k8s.io
+  kind: User
+  name: jane.doe@example.com
+```
+
+Note: tokens requested by users carry the standard claims (`iss`, `sub`, `aud`, etc.) and `gardener.cloud.workloadIdentity`, but no `shoot`/`project`/`seed` context claims (only gardenlets get those). Trust relationships that match on the `sub` claim (as recommended by the provider extension docs) work as expected.
 
 ## Examples
 
